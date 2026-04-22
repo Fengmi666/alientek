@@ -1,0 +1,718 @@
+/**
+ * @file lcd.c
+ * @brief LCD显示驱动实现
+ *
+ * 实现LCD屏幕的帧缓冲管理、2D图形绘制和FreeType字体渲染
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/fb.h>
+#include <stdarg.h>
+#include "lcd.h"
+
+/**
+ * @brief BMP文件头（14字节）
+ */
+#pragma pack(1)
+typedef struct {
+    unsigned short type;      /**< 文件类型，0x4D42表示BMP */
+    unsigned int size;        /**< 文件大小 */
+    unsigned short reserved1; /**< 保留字段 */
+    unsigned short reserved2; /**< 保留字段 */
+    unsigned int offset;      /**< 像素数据偏移量 */
+} BMPFileHeader;
+
+/**
+ * @brief BMP信息头（40字节）
+ */
+typedef struct {
+    unsigned int size;            /**< 信息头大小 */
+    int width;                    /**< 图像宽度 */
+    int height;                   /**< 图像高度 */
+    unsigned short planes;        /**< 色彩平面数 */
+    unsigned short bit_count;     /**< 每像素位数 */
+    unsigned int compression;     /**< 压缩方式 */
+    unsigned int image_size;      /**< 像素数据大小 */
+    int x_pels_per_meter;        /**< 水平分辨率 */
+    int y_pels_per_meter;        /**< 垂直分辨率 */
+    unsigned int colors_used;     /**< 调色板颜色数 */
+    unsigned int colors_important;/**< 重要颜色数 */
+} BMPInfoHeader;
+#pragma pack()
+
+/**
+ * @brief 帧缓冲文件描述符
+ */
+static int fb_fd = -1;
+
+/**
+ * @brief LCD参数
+ */
+static LCD_Params lcd_params;
+
+/**
+ * @brief 屏幕映射基地址
+ */
+static uint32_t *screen_base = NULL;
+
+/**
+ * @brief 后缓冲区指针（用于双缓冲）
+ */
+static uint32_t *back_buffer = NULL;
+
+/**
+ * @brief 后缓冲区大小
+ */
+static uint32_t back_buffer_size;
+
+/**
+ * @brief FreeType库实例
+ */
+static FT_Library g_ft_library;
+
+/**
+ * @brief FreeType字体面
+ */
+static FT_Face g_ft_face;
+
+/**
+ * @brief FreeType初始化标志
+ */
+static int g_ft_initialized = 0;
+
+/**
+ * @brief 8x12像素ASCII字符点阵（95个可打印字符）
+ */
+#pragma pack(1)
+static const uint8_t char_map[95][12] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
+    {0x00,0x00,0x18,0x18,0x18,0x18,0x18,0x00,0x18,0x00,0x00,0x00},
+    {0x00,0x6C,0x6C,0x6C,0x6C,0x6C,0x6C,0x00,0x00,0x00,0x00,0x00},
+    {0x00,0x7C,0x60,0x60,0x60,0x60,0x7C,0x00,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x7C,0x66,0x66,0x66,0x66,0x66,0x7C,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x06,0x06,0x06,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x7E,0x06,0x06,0x7E,0x06,0x06,0x7E,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x66,0x66,0x66,0x66,0x7F,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x66,0x3C,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x66,0x66,0x3E,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x66,0x3C,0x3C,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x00,0x18,0x18,0x7E,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x30,0x18,0x0C,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x7F,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x3C,0x3C,0x18,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x66,0x3C,0x3C,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x3C,0x18,0x18,0x18,0x3C,0x66,0x00,0x00,0x00,0x00},
+    {0x00,0x7F,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x00,0x63,0x77,0x7F,0x6B,0x63,0x63,0x63,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x66,0x7E,0x06,0x06,0x06,0x00,0x00,0x00,0x00},
+    {0x00,0x3C,0x66,0x06,0x7E,0x60,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x00,0x66,0x66,0x3C,0x18,0x3C,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00},
+    {0x7F,0x06,0x06,0x7E,0x06,0x06,0x06,0x06,0x06,0x7F,0x00,0x00},
+    {0x3C,0x66,0x06,0x6E,0x66,0x66,0x66,0x3E,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x7F,0x00,0x00,0x00,0x00},
+    {0x3C,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x1E,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x3C,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x7F,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x66,0x66,0x3C,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x3C,0x18,0x3C,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x3C,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x7F,0x60,0x30,0x18,0x0C,0x06,0x03,0x7F,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x3C,0x18,0x3C,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x18,0x18,0x18,0x3C,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x3C,0x18,0x18,0x18,0x66,0x3C,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x3C,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x7F,0x06,0x0C,0x18,0x30,0x60,0x60,0x7F,0x00,0x00,0x00,0x00},
+    {0x7C,0x60,0x60,0x60,0x60,0x60,0x60,0x7C,0x00,0x00,0x00,0x00},
+    {0x3C,0x30,0x30,0x30,0x30,0x30,0x30,0x3C,0x00,0x00,0x00,0x00},
+    {0x7C,0x60,0x60,0x60,0x60,0x60,0x60,0x7C,0x00,0x00,0x00,0x00},
+    {0x7F,0x60,0x60,0x60,0x7E,0x60,0x60,0x60,0x00,0x00,0x00,0x00},
+    {0x7F,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x7F,0x06,0x06,0x06,0x06,0x06,0x06,0x06,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x3C,0x18,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x30,0x18,0x0C,0x66,0x3C,0x66,0x00,0x00,0x00,0x00},
+    {0x7F,0x06,0x0C,0x18,0x30,0x60,0x60,0x60,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x66,0x3C,0x3C,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x3C,0x18,0x18,0x18,0x3C,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x30,0x18,0x0C,0x66,0x3C,0x66,0x00,0x00,0x00,0x00},
+    {0x1E,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x1E,0x00,0x00,0x00,0x00},
+    {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00,0x00,0x00,0x00},
+    {0x1E,0x06,0x06,0x06,0x06,0x06,0x06,0x1E,0x00,0x00,0x00,0x00},
+    {0x0E,0x06,0x06,0x06,0x06,0x36,0x3C,0x18,0x00,0x00,0x00,0x00},
+    {0x66,0x3C,0x18,0x18,0x18,0x3C,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x7F,0x00,0x00,0x00,0x00},
+    {0x63,0x77,0x7F,0x6B,0x63,0x63,0x63,0x63,0x00,0x00,0x00,0x00},
+    {0x66,0x66,0x3C,0x3C,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00},
+    {0x7C,0x66,0x66,0x66,0x66,0x66,0x66,0x7C,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x06,0x06,0x06,0x66,0x3C,0x66,0x00,0x00,0x00,0x00},
+    {0x7E,0x06,0x06,0x7E,0x06,0x06,0x06,0x7E,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x06,0x7E,0x60,0x66,0x3C,0x66,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00},
+    {0x3C,0x66,0x66,0x66,0x66,0x3C,0x18,0x18,0x00,0x00,0x00,0x00},
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00,0x00,0x00,0x00,0x00},
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00,0x00,0x00,0x00,0x00},
+    {0x20,0x10,0x08,0x04,0x08,0x10,0x20,0x41,0x00,0x00,0x00,0x00},
+    {0x02,0x04,0x08,0x10,0x08,0x04,0x02,0x41,0x00,0x00,0x00,0x00},
+    {0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
+    {0x41,0x22,0x14,0x08,0x14,0x22,0x41,0x00,0x00,0x00,0x00,0x00}
+};
+#pragma pack()
+
+/**
+ * @brief 直接绘制像素（带边界检查）
+ * @param x X坐标
+ * @param y Y坐标
+ * @param color 颜色值
+ */
+static inline void draw_pixel_direct(uint32_t x, uint32_t y, uint32_t color)
+{
+    if (x >= (uint32_t)lcd_params.width)
+        x = lcd_params.width - 1;
+    if (y >= (uint32_t)lcd_params.height)
+        y = lcd_params.height - 1;
+    back_buffer[y * (lcd_params.line_length / 4) + x] = color;
+}
+
+/**
+ * @brief 初始化LCD设备
+ * @return 成功返回0，失败返回-1
+ *
+ * 初始化流程：
+ * 1. 打开帧缓冲设备 /dev/fb0
+ * 2. 获取屏幕可变信息和固定信息
+ * 3. 分配后缓冲区（双缓冲）
+ * 4. 映射屏幕内存
+ */
+int lcd_init(void)
+{
+    struct fb_fix_screeninfo fb_fix;
+    struct fb_var_screeninfo fb_var;
+
+    fb_fd = open("/dev/fb0", O_RDWR);
+    if (fb_fd < 0) {
+        perror("open /dev/fb0 error");
+        return -1;
+    }
+
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0) {
+        perror("ioctl FBIOGET_VSCREENINFO error");
+        close(fb_fd);
+        return -1;
+    }
+
+    if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0) {
+        perror("ioctl FBIOGET_FSCREENINFO error");
+        close(fb_fd);
+        return -1;
+    }
+
+    lcd_params.width = fb_var.xres;
+    lcd_params.height = fb_var.yres;
+    lcd_params.bpp = fb_var.bits_per_pixel;
+    lcd_params.line_length = fb_fix.line_length;
+
+    back_buffer_size = lcd_params.line_length * lcd_params.height;
+
+    back_buffer = malloc(back_buffer_size);
+    if (!back_buffer) {
+        perror("malloc back_buffer error");
+        close(fb_fd);
+        return -1;
+    }
+    memset(back_buffer, 0, back_buffer_size);
+
+    screen_base = mmap(NULL, back_buffer_size, PROT_WRITE, MAP_SHARED, fb_fd, 0);
+    if (MAP_FAILED == (void *)screen_base) {
+        perror("mmap error");
+        free(back_buffer);
+        close(fb_fd);
+        return -1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief 清理LCD资源
+ */
+void lcd_cleanup(void)
+{
+    if (screen_base != NULL && screen_base != MAP_FAILED) {
+        munmap(screen_base, back_buffer_size);
+        screen_base = NULL;
+    }
+    if (back_buffer) {
+        free(back_buffer);
+        back_buffer = NULL;
+    }
+    if (fb_fd >= 0) {
+        close(fb_fd);
+        fb_fd = -1;
+    }
+}
+
+/**
+ * @brief 获取LCD参数
+ * @return LCD参数结构体
+ */
+LCD_Params lcd_get_params(void)
+{
+    return lcd_params;
+}
+
+/**
+ * @brief 同步帧缓冲到屏幕
+ *
+ * 将后缓冲区的内容复制到显示缓冲区
+ */
+void lcd_sync(void)
+{
+    if (screen_base && back_buffer) {
+        memcpy(screen_base, back_buffer, back_buffer_size);
+    }
+}
+
+/**
+ * @brief 清屏
+ * @param color 填充颜色
+ */
+void lcd_clear(uint32_t color)
+{
+    uint32_t i;
+    if (!back_buffer) return;
+    for (i = 0; i < (uint32_t)(back_buffer_size / 4); i++) {
+        back_buffer[i] = color;
+    }
+}
+
+/**
+ * @brief 画点
+ * @param x X坐标
+ * @param y Y坐标
+ * @param color 颜色
+ */
+void lcd_draw_point(uint32_t x, uint32_t y, uint32_t color)
+{
+    if (!back_buffer) return;
+    draw_pixel_direct(x, y, color);
+}
+
+/**
+ * @brief 画水平线
+ * @param x 起始X坐标
+ * @param y Y坐标
+ * @param length 长度
+ * @param color 颜色
+ */
+void lcd_draw_hline(uint32_t x, uint32_t y, uint32_t length, uint32_t color)
+{
+    uint32_t i;
+    uint32_t end;
+    uint32_t temp;
+
+    if (!back_buffer) return;
+
+    if (x >= (uint32_t)lcd_params.width)
+        x = lcd_params.width - 1;
+    if (y >= (uint32_t)lcd_params.height)
+        y = lcd_params.height - 1;
+
+    end = x + length - 1;
+    if (end >= (uint32_t)lcd_params.width)
+        end = lcd_params.width - 1;
+
+    temp = y * (lcd_params.line_length / 4) + x;
+    for (i = x; i <= end; i++, temp++)
+        back_buffer[temp] = color;
+}
+
+/**
+ * @brief 画垂直线
+ * @param x X坐标
+ * @param y 起始Y坐标
+ * @param length 长度
+ * @param color 颜色
+ */
+void lcd_draw_vline(uint32_t x, uint32_t y, uint32_t length, uint32_t color)
+{
+    uint32_t i;
+    uint32_t end;
+    uint32_t temp;
+
+    if (!back_buffer) return;
+
+    if (x >= (uint32_t)lcd_params.width)
+        x = lcd_params.width - 1;
+    if (y >= (uint32_t)lcd_params.height)
+        y = lcd_params.height - 1;
+
+    end = y + length - 1;
+    if (end >= (uint32_t)lcd_params.height)
+        end = lcd_params.height - 1;
+
+    temp = y * (lcd_params.line_length / 4) + x;
+    for (i = y; i <= end; i++, temp += (lcd_params.line_length / 4))
+        back_buffer[temp] = color;
+}
+
+/**
+ * @brief 画矩形边框
+ * @param x1 左上角X坐标
+ * @param y1 左上角Y坐标
+ * @param x2 右下角X坐标
+ * @param y2 右下角Y坐标
+ * @param color 颜色
+ */
+void lcd_draw_rect(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color)
+{
+    uint32_t x_len = x2 - x1 + 1;
+    uint32_t y_len = y2 - y1 - 1;
+
+    if (!back_buffer) return;
+
+    lcd_draw_hline(x1, y1, x_len, color);
+    lcd_draw_hline(x1, y2, x_len, color);
+    if (y_len > 0) {
+        lcd_draw_vline(x1, y1 + 1, y_len, color);
+        lcd_draw_vline(x2, y1 + 1, y_len, color);
+    }
+}
+
+/**
+ * @brief 填充矩形区域
+ * @param x1 左上角X坐标
+ * @param y1 左上角Y坐标
+ * @param x2 右下角X坐标
+ * @param y2 右下角Y坐标
+ * @param color 填充颜色
+ */
+void lcd_fill(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color)
+{
+    uint32_t y;
+    uint32_t x;
+    uint32_t temp;
+
+    if (!back_buffer) return;
+
+    if (x2 >= (uint32_t)lcd_params.width)
+        x2 = lcd_params.width - 1;
+    if (y2 >= (uint32_t)lcd_params.height)
+        y2 = lcd_params.height - 1;
+
+    for (y = y1, temp = y1 * (lcd_params.line_length / 4); y <= y2; y++, temp += (lcd_params.line_length / 4)) {
+        for (x = x1; x <= x2; x++)
+            back_buffer[temp + x] = color;
+    }
+}
+
+/**
+ * @brief 绘制ASCII字符
+ * @param x X坐标
+ * @param y Y坐标
+ * @param c 字符
+ * @param color 颜色
+ */
+void lcd_draw_char(uint32_t x, uint32_t y, char c, uint32_t color)
+{
+    uint32_t i, j;
+    uint8_t mask;
+    uint8_t char_offset = c - ' ';
+
+    if (!back_buffer) return;
+    if (char_offset >= 95) return;
+
+    for (i = 0; i < 12; i++) {
+        mask = char_map[char_offset][i];
+        for (j = 0; j < 8; j++) {
+            if (mask & (0x80 >> j))
+                draw_pixel_direct(x + j, y + i, color);
+        }
+    }
+}
+
+/**
+ * @brief 绘制ASCII字符串
+ * @param x X坐标
+ * @param y Y坐标
+ * @param str 字符串
+ * @param color 颜色
+ */
+void lcd_draw_string(uint32_t x, uint32_t y, const char *str, uint32_t color)
+{
+    uint32_t i = 0;
+
+    if (!back_buffer) return;
+
+    while (str[i] != '\0') {
+        lcd_draw_char(x + i * 8, y, str[i], color);
+        i++;
+    }
+}
+
+/**
+ * @brief 绘制BMP图片
+ * @param bmp_path BMP文件路径
+ * @param start_x 起始X坐标
+ * @param start_y 起始Y坐标
+ * @return 成功返回0，失败返回-1
+ */
+int lcd_draw_bmp(const char *bmp_path, uint32_t start_x, uint32_t start_y)
+{
+    int bmp_fd;
+    BMPFileHeader file_header;
+    BMPInfoHeader info_header;
+    uint8_t *pixel_data = NULL;
+    uint32_t row, col;
+    uint32_t bmp_width, bmp_height;
+    uint32_t row_size;
+    uint32_t actual_row_size;
+    uint8_t *row_ptr;
+
+    if (!back_buffer) return -1;
+
+    bmp_fd = open(bmp_path, O_RDONLY);
+    if (bmp_fd < 0) {
+        perror("open BMP error");
+        return -1;
+    }
+
+    if (read(bmp_fd, &file_header, sizeof(BMPFileHeader)) != sizeof(BMPFileHeader)) {
+        close(bmp_fd);
+        return -1;
+    }
+
+    if (file_header.type != 0x4D42) {
+        close(bmp_fd);
+        return -1;
+    }
+
+    if (read(bmp_fd, &info_header, sizeof(BMPInfoHeader)) != sizeof(BMPInfoHeader)) {
+        close(bmp_fd);
+        return -1;
+    }
+
+    if (info_header.compression != 0 && info_header.compression != 3) {
+        close(bmp_fd);
+        return -1;
+    }
+
+    if (info_header.bit_count != 24 && info_header.bit_count != 32) {
+        close(bmp_fd);
+        return -1;
+    }
+
+    bmp_width = info_header.width;
+    bmp_height = info_header.height < 0 ? -info_header.height : info_header.height;
+    int bottom_up = (info_header.height > 0);
+
+    if (info_header.bit_count == 24) {
+        actual_row_size = bmp_width * 3;
+        row_size = (actual_row_size + 3) & ~3;
+    } else {
+        actual_row_size = bmp_width * 4;
+        row_size = bmp_width * 4;
+    }
+
+    pixel_data = malloc(row_size * bmp_height);
+    if (!pixel_data) {
+        close(bmp_fd);
+        return -1;
+    }
+
+    lseek(bmp_fd, file_header.offset, SEEK_SET);
+    if (read(bmp_fd, pixel_data, row_size * bmp_height) != (int)(row_size * bmp_height)) {
+        free(pixel_data);
+        close(bmp_fd);
+        return -1;
+    }
+
+    close(bmp_fd);
+
+    for (row = 0; row < bmp_height; row++) {
+        uint32_t screen_y;
+        if (bottom_up) {
+            screen_y = start_y + (bmp_height - 1 - row);
+        } else {
+            screen_y = start_y + row;
+        }
+
+        if (screen_y >= (uint32_t)lcd_params.height)
+            continue;
+
+        row_ptr = pixel_data + row * row_size;
+
+        for (col = 0; col < bmp_width; col++) {
+            uint32_t screen_x = start_x + col;
+
+            if (screen_x >= (uint32_t)lcd_params.width)
+                continue;
+
+            uint8_t b, g, r, a;
+
+            if (info_header.bit_count == 24) {
+                b = row_ptr[col * 3 + 0];
+                g = row_ptr[col * 3 + 1];
+                r = row_ptr[col * 3 + 2];
+                a = 0;
+            } else {
+                b = row_ptr[col * 4 + 0];
+                g = row_ptr[col * 4 + 1];
+                r = row_ptr[col * 4 + 2];
+                a = row_ptr[col * 4 + 3];
+            }
+
+            uint32_t color = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+
+            if (a < 128) {
+                continue;
+            }
+
+            draw_pixel_direct(screen_x, screen_y, color);
+        }
+    }
+
+    free(pixel_data);
+    return 0;
+}
+
+/**
+ * @brief 初始化FreeType字体引擎
+ * @param font_path 字体文件路径
+ * @param font_size 字体大小
+ * @return 成功返回0，失败返回-1
+ */
+int lcd_freetype_init(const char *font_path, uint32_t font_size)
+{
+    FT_Error error;
+
+    error = FT_Init_FreeType(&g_ft_library);
+    if (error) {
+        fprintf(stderr, "FreeType init error: %d\n", error);
+        return -1;
+    }
+
+    error = FT_New_Face(g_ft_library, font_path, 0, &g_ft_face);
+    if (error) {
+        fprintf(stderr, "FreeType new face error: %d\n", error);
+        FT_Done_FreeType(g_ft_library);
+        return -1;
+    }
+
+    error = FT_Set_Pixel_Sizes(g_ft_face, 0, font_size);
+    if (error) {
+        fprintf(stderr, "FreeType set pixel size error: %d\n", error);
+        FT_Done_Face(g_ft_face);
+        FT_Done_FreeType(g_ft_library);
+        return -1;
+    }
+
+    g_ft_initialized = 1;
+    return 0;
+}
+
+/**
+ * @brief 设置FreeType字体大小
+ * @param font_size 字体大小
+ */
+void lcd_freetype_set_size(uint32_t font_size)
+{
+    if (!g_ft_initialized)
+        return;
+
+    FT_Set_Pixel_Sizes(g_ft_face, 0, font_size);
+}
+
+/**
+ * @brief 使用FreeType绘制中文字符串
+ * @param x X坐标
+ * @param y Y坐标
+ * @param str 字符串（支持UTF-8编码的中文）
+ * @param color 颜色
+ */
+void lcd_draw_string_cn(uint32_t x, uint32_t y, const char *str, uint32_t color)
+{
+    if (!back_buffer || !g_ft_initialized)
+        return;
+
+    uint32_t pen_x = x;
+    uint32_t pen_y = y;
+    const char *p = str;
+    FT_GlyphSlot g = g_ft_face->glyph;
+
+    while (*p) {
+        if ((*p & 0x80) == 0) {
+            unsigned char c = *p;
+            int error = FT_Load_Char(g_ft_face, c, FT_LOAD_RENDER);
+            if (!error) {
+                uint32_t i, j;
+                for (j = 0; j < g->bitmap.rows; j++) {
+                    for (i = 0; i < g->bitmap.width; i++) {
+                        unsigned char val = g->bitmap.buffer[j * g->bitmap.width + i];
+                        if (val > 128) {
+                            draw_pixel_direct(pen_x + i, pen_y + j, color);
+                        }
+                    }
+                }
+                pen_x += g->advance.x >> 6;
+            }
+            p++;
+        } else if ((*p & 0xE0) == 0xC0) {
+            unsigned int code = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+            int error = FT_Load_Char(g_ft_face, code, FT_LOAD_RENDER);
+            if (!error) {
+                uint32_t i, j;
+                for (j = 0; j < g->bitmap.rows; j++) {
+                    for (i = 0; i < g->bitmap.width; i++) {
+                        unsigned char val = g->bitmap.buffer[j * g->bitmap.width + i];
+                        if (val > 128) {
+                            draw_pixel_direct(pen_x + i, pen_y + j, color);
+                        }
+                    }
+                }
+                pen_x += g->advance.x >> 6;
+            }
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0) {
+            unsigned int code = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            int error = FT_Load_Char(g_ft_face, code, FT_LOAD_RENDER);
+            if (!error) {
+                uint32_t i, j;
+                for (j = 0; j < g->bitmap.rows; j++) {
+                    for (i = 0; i < g->bitmap.width; i++) {
+                        unsigned char val = g->bitmap.buffer[j * g->bitmap.width + i];
+                        if (val > 128) {
+                            draw_pixel_direct(pen_x + i, pen_y + j, color);
+                        }
+                    }
+                }
+                pen_x += g->advance.x >> 6;
+            }
+            p += 3;
+        } else {
+            p++;
+        }
+    }
+}
