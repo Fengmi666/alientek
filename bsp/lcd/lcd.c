@@ -14,8 +14,11 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <linux/fb.h>
 #include <stdarg.h>
+#include <stdint.h>
+#include <inttypes.h>
 #include "lcd.h"
 
 /**
@@ -74,26 +77,64 @@ static LCD_Params lcd_params;
  * 通过mmap将帧缓冲设备映射到进程地址空间
  * 直接写入此内存区域即可改变屏幕显示
  * MAP_FAILED((void*)-1))表示映射失败
+ *
+ * 注意：零拷贝双缓冲模式下，两倍虚拟显存被映射到此地址
+ * - 前半部分 [0, yres)：缓冲区0
+ * - 后半部分 [yres, 2*yres)：缓冲区1
  */
 static uint32_t *screen_base = NULL;
 
 /**
- * @brief 后缓冲区指针（用于双缓冲）
+ * @brief 当前绘制缓冲区指针
  *
- * 双缓冲机制：
- * - 程序所有绘制操作都写入back_buffer
- * - back_buffer与screen_base是两块独立内存
- * - 调用lcd_sync()时将back_buffer内容复制到screen_base
- * 这样可以避免直接写入可见屏幕导致的闪烁问题
+ * 零拷贝双缓冲机制：
+ * - 程序所有绘制操作都写入 draw_buffer
+ * - 每次 lcd_sync() 时通过 FBIOPAN_DISPLAY 切换显示区域
+ * - 切换后更新 draw_buffer 指向另一个缓冲区
+ * - 全程没有任何 memcpy，只有指针切换
  */
-static uint32_t *back_buffer = NULL;
+static uint32_t *draw_buffer = NULL;
 
 /**
- * @brief 后缓冲区大小（字节）
+ * @brief 当前缓冲区索引（0 或 1）
  *
- * 计算公式：line_length * height
- * 用于内存分配和内存拷贝操作
+ * 用于标识当前绘制使用的是哪个缓冲区
+ * 0 = 缓冲区0（上半屏）
+ * 1 = 缓冲区1（下半屏）
  */
+static int current_buffer = 0;
+
+/**
+ * @brief 单帧大小（字节）
+ *
+ * 计算公式：line_length * yres
+ * 用于计算缓冲区偏移量和内存映射大小
+ */
+static uint32_t frame_size;
+
+/**
+ * @brief 是否使用零拷贝模式
+ *
+ * 如果驱动支持 FBIOPAN_DISPLAY，则为 1
+ * 否则为 0，使用传统的 memcpy 模式
+ */
+static int use_pan_display = 1;
+
+/**
+ * @brief 性能统计变量
+ */
+static int g_sync_count = 0;
+static int64_t g_sync_total_us = 0;
+static int64_t g_sync_max_us = 0;
+static int64_t g_sync_min_us = INT64_MAX;
+
+/**
+ * @brief 后备缓冲区（用于非零拷贝模式）
+ *
+ * 当驱动不支持 FBIOPAN_DISPLAY 时
+ * 使用传统的 malloc + memcpy 双缓冲模式
+ */
+static uint32_t *back_buffer = NULL;
 static uint32_t back_buffer_size;
 
 /**
@@ -239,17 +280,13 @@ static const uint8_t char_map[95][12] = {
  */
 static inline void draw_pixel_direct(uint32_t x, uint32_t y, uint32_t color)
 {
-    /* 检查X坐标是否超出右边界，如果是则截断到最右像素 */
     if (x >= (uint32_t)lcd_params.width)
         x = lcd_params.width - 1;
 
-    /* 检查Y坐标是否超出下边界，如果是则截断到最下像素 */
     if (y >= (uint32_t)lcd_params.height)
         y = lcd_params.height - 1;
 
-    /* 计算像素在缓冲区中的位置并写入颜色值 */
-    /* line_length / 4 表示每行的像素数（假设32bpp） */
-    back_buffer[y * (lcd_params.line_length / 4) + x] = color;
+    draw_buffer[y * (lcd_params.line_length / 4) + x] = color;
 }
 
 /**
@@ -298,84 +335,86 @@ static inline void draw_pixel_direct(uint32_t x, uint32_t y, uint32_t color)
  */
 int lcd_init(void)
 {
-    /* 定义用于存储屏幕可变信息和固定信息的结构体 */
-    struct fb_fix_screeninfo fb_fix;  /* 固定屏幕信息（行长度、帧缓冲长度等） */
-    struct fb_var_screeninfo fb_var;  /* 可变屏幕信息（分辨率、色深等） */
+    struct fb_fix_screeninfo fb_fix;
+    struct fb_var_screeninfo fb_var;
 
-    /* 第1步：打开帧缓冲设备文件 /dev/fb0 */
-    /* O_RDWR表示以读写模式打开 */
     fb_fd = open("/dev/fb0", O_RDWR);
-
-    /* 检查打开是否成功，fb_fd < 0表示失败 */
     if (fb_fd < 0) {
-        /* perror会打印"open /dev/fb0 error: "加上系统错误描述 */
         perror("open /dev/fb0 error");
-        return -1;  /* 返回错误码 */
-    }
-
-    /* 第2步：获取屏幕可变信息（分辨率、色深等） */
-    /* FBIOGET_VSCREENINFO是Linux帧缓冲驱动的ioctl命令 */
-    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0) {
-        /* 获取失败，打印错误并关闭文件描述符 */
-        perror("ioctl FBIOGET_VSCREENINFO error");
-        close(fb_fd);  /* 关闭已打开的设备 */
         return -1;
     }
 
-    /* 第3步：获取屏幕固定信息（行长度、缓冲区大小等） */
-    /* FBIOGET_FSCREENINFO是另一个ioctl命令 */
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0) {
+        perror("ioctl FBIOGET_VSCREENINFO error");
+        close(fb_fd);
+        return -1;
+    }
+
+    fb_var.yres_virtual = fb_var.yres * 2;
+    if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &fb_var) < 0) {
+        perror("ioctl FBIOPUT_VSCREENINFO error");
+        use_pan_display = 0;
+        fb_var.yres_virtual = fb_var.yres;
+    }
+
     if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0) {
         perror("ioctl FBIOGET_FSCREENINFO error");
-        close(fb_fd);  /* 关闭已打开的设备 */
+        close(fb_fd);
         return -1;
     }
 
-    /* 第4步：保存LCD参数到全局结构体 */
-    /* 从fb_var获取用户可见的屏幕参数 */
-    lcd_params.width = fb_var.xres;           /* 屏幕宽度（像素） */
-    lcd_params.height = fb_var.yres;          /* 屏幕高度（像素） */
-    lcd_params.bpp = fb_var.bits_per_pixel;   /* 每像素位数（色深） */
-    lcd_params.line_length = fb_fix.line_length;  /* 每行字节数（含对齐） */
+    lcd_params.width = fb_var.xres;
+    lcd_params.height = fb_var.yres;
+    lcd_params.bpp = fb_var.bits_per_pixel;
+    lcd_params.line_length = fb_fix.line_length;
 
-    /* 第5步：计算后缓冲区大小 */
-    /* 缓冲区大小 = 每行字节数 * 屏幕高度 */
-    back_buffer_size = lcd_params.line_length * lcd_params.height;
+    frame_size = lcd_params.line_length * lcd_params.height;
 
-    /* 第6步：分配后缓冲区内存 */
-    /* malloc分配指定大小的内存，返回NULL表示失败 */
-    back_buffer = malloc(back_buffer_size);
-    if (!back_buffer) {  /* 检查分配是否成功 */
-        perror("malloc back_buffer error");
-        close(fb_fd);    /* 分配失败，关闭设备文件 */
-        return -1;
+    if (use_pan_display) {
+        screen_base = mmap(NULL, frame_size * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+        if (MAP_FAILED == (void *)screen_base) {
+            perror("mmap error");
+            use_pan_display = 0;
+        }
     }
 
-    /* 第7步：初始化后缓冲区为全0（对应黑色） */
-    /* memset将back_buffer指向的内存区域前back_buffer_size字节都设置为0 */
-    memset(back_buffer, 0, back_buffer_size);
+    if (!use_pan_display) {
+        screen_base = mmap(NULL, frame_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+        if (MAP_FAILED == (void *)screen_base) {
+            perror("mmap error");
+            close(fb_fd);
+            return -1;
+        }
 
-    /* 第8步：映射屏幕内存到进程地址空间 */
-    /* mmap参数说明：
-     * NULL：让内核选择映射地址
-     * back_buffer_size：要映射的内存大小
-     * PROT_WRITE：映射区域可写
-     * MAP_SHARED：映射区域对映射文件的修改会反映到文件本身
-     * fb_fd：被映射的文件描述符
-     * 0：文件偏移量，从文件开头开始映射
-     */
-    screen_base = mmap(NULL, back_buffer_size, PROT_WRITE, MAP_SHARED, fb_fd, 0);
+        back_buffer_size = frame_size;
+        back_buffer = malloc(back_buffer_size);
+        if (!back_buffer) {
+            perror("malloc back_buffer error");
+            munmap(screen_base, frame_size);
+            close(fb_fd);
+            return -1;
+        }
+        memset(back_buffer, 0, back_buffer_size);
+        draw_buffer = back_buffer;
+    } else {
+        current_buffer = 0;
+        draw_buffer = screen_base;
+        memset(screen_base, 0, frame_size * 2);
 
-    /* 第9步：检查映射是否成功 */
-    /* MAP_FAILED的典型值是(void*)-1 */
-    if (MAP_FAILED == (void *)screen_base) {
-        perror("mmap error");
-        free(back_buffer);   /* 释放已分配的缓冲区 */
-        close(fb_fd);        /* 关闭设备文件 */
-        return -1;
+        if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0) {
+            return -1;
+        }
+        fb_var.xoffset = 0;
+        fb_var.yoffset = 0;
+        if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
+            perror("lcd_init FBIOPAN_DISPLAY error");
+            use_pan_display = 0;
+        }
     }
 
-    /* 第10步：初始化成功，返回0 */
-    /* 此时back_buffer可用于绘制，screen_base是实际显示内存 */
+    printf("lcd_init: width=%d, height=%d, yres_virtual=%d, line_length=%d, frame_size=%d, use_pan_display=%d\n",
+           lcd_params.width, lcd_params.height, fb_var.yres_virtual, lcd_params.line_length, frame_size, use_pan_display);
+
     return 0;
 }
 
@@ -398,26 +437,31 @@ int lcd_init(void)
  */
 void lcd_cleanup(void)
 {
-    /* 第1步：取消屏幕内存映射 */
-    /* 检查screen_base是否有效（不为NULL且不是MAP_FAILED） */
+    if (g_sync_count > 0) {
+        printf("LCD Sync Stats: count=%d, avg=%lld us, min=%lld us, max=%lld us\n",
+               g_sync_count, (long long)g_sync_total_us / g_sync_count,
+               (long long)g_sync_min_us, (long long)g_sync_max_us);
+    }
+
     if (screen_base != NULL && screen_base != MAP_FAILED) {
-        /* munmap参数：映射地址和大小 */
-        munmap(screen_base, back_buffer_size);
-        screen_base = NULL;  /* 重置指针，避免悬空引用 */
+        if (use_pan_display) {
+            munmap(screen_base, frame_size * 2);
+        } else {
+            munmap(screen_base, frame_size);
+        }
+        screen_base = NULL;
     }
 
-    /* 第2步：释放后缓冲区内存 */
-    /* 检查back_buffer是否有效（不为NULL） */
-    if (back_buffer) {
-        free(back_buffer);   /* 释放堆内存 */
-        back_buffer = NULL;  /* 重置指针 */
+    if (!use_pan_display && back_buffer) {
+        free(back_buffer);
+        back_buffer = NULL;
     }
 
-    /* 第3步：关闭帧缓冲设备文件 */
-    /* 检查文件描述符是否有效（>= 0表示打开状态） */
+    draw_buffer = NULL;
+
     if (fb_fd >= 0) {
-        close(fb_fd);        /* 关闭文件 */
-        fb_fd = -1;          /* 重置为无效值 */
+        close(fb_fd);
+        fb_fd = -1;
     }
 }
 
@@ -444,35 +488,87 @@ LCD_Params lcd_get_params(void)
 }
 
 /**
- * @brief 同步帧缓冲到屏幕
+ * @brief 同步帧缓冲到屏幕（零拷贝双缓冲）
  *
- * 将后缓冲区(back_buffer)的内容复制到显示缓冲区(screen_base)
+ * 使用 FBIOPAN_DISPLAY 实现零拷贝翻页 (Page Flip)
  * 调用后屏幕会显示最近的所有绘制操作
  *
  * 工作原理：
- * 1. 程序只写入back_buffer（后缓冲区）
- * 2. back_buffer与screen_base是两块独立的内存
- * 3. memcpy将back_buffer内容复制到screen_base
- * 4. screen_base直接映射到LCD显示内存
+ * 1. 程序所有绘制操作都写入 draw_buffer
+ * 2. 调用 lcd_sync() 时通过 FBIOPAN_DISPLAY 切换显示区域
+ * 3. 通过 FBIO_WAITFORVSYNC 等待垂直同步，防止画面撕裂
+ * 4. 切换 draw_buffer 指向另一个缓冲区供下一帧绘制
  *
- * 这就是双缓冲机制：
- * - 避免直接写入可见屏幕导致闪烁
- * - 先在后台画完，再一次性显示
+ * 零拷贝机制：
+ * - 全程没有任何 memcpy，只有指针切换
+ * - 大幅降低 CPU 占用率
+ * - 配合 VSYNC 能实现极其丝滑的 60FPS 动画
  *
  * 调用时机：
  * - 每帧绘制完成后调用
- * - 通常与UI刷新逻辑配合使用
+ * - 通常与 UI 刷新逻辑配合使用
  */
 void lcd_sync(void)
 {
-    /* 检查两个缓冲区指针是否有效 */
-    if (screen_base && back_buffer) {
-        /* 使用memcpy进行内存复制 */
-        /* 源地址：back_buffer */
-        /* 目的地址：screen_base */
-        /* 复制大小：back_buffer_size字节 */
-        memcpy(screen_base, back_buffer, back_buffer_size);
+    struct timeval tv_start, tv_end;
+
+    if (!use_pan_display) {
+        gettimeofday(&tv_start, NULL);
+        if (screen_base && back_buffer) {
+            memcpy(screen_base, back_buffer, back_buffer_size);
+        }
+        gettimeofday(&tv_end, NULL);
+        int64_t elapsed = (tv_end.tv_sec - tv_start.tv_sec) * 1000000 + (tv_end.tv_usec - tv_start.tv_usec);
+        g_sync_count++;
+        g_sync_total_us += elapsed;
+        if (elapsed > g_sync_max_us) g_sync_max_us = elapsed;
+        if (elapsed < g_sync_min_us) g_sync_min_us = elapsed;
+        return;
     }
+
+    struct fb_var_screeninfo fb_var;
+
+    gettimeofday(&tv_start, NULL);
+
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0) {
+        return;
+    }
+
+    fb_var.xoffset = 0;
+    fb_var.yoffset = current_buffer * fb_var.yres;
+
+    if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
+        perror("lcd_sync FBIOPAN_DISPLAY error");
+    }
+
+    int dummy = 0;
+    ioctl(fb_fd, FBIO_WAITFORVSYNC, &dummy);
+
+    current_buffer = 1 - current_buffer;
+    draw_buffer = (uint32_t*)((uint8_t*)screen_base + (current_buffer * frame_size));
+
+    gettimeofday(&tv_end, NULL);
+    int64_t elapsed = (tv_end.tv_sec - tv_start.tv_sec) * 1000000 + (tv_end.tv_usec - tv_start.tv_usec);
+    g_sync_count++;
+    g_sync_total_us += elapsed;
+    if (elapsed > g_sync_max_us) g_sync_max_us = elapsed;
+    if (elapsed < g_sync_min_us) g_sync_min_us = elapsed;
+}
+
+void lcd_get_stats(int *count, int64_t *avg_us, int64_t *min_us, int64_t *max_us)
+{
+    *count = g_sync_count;
+    *avg_us = (g_sync_count > 0) ? (g_sync_total_us / g_sync_count) : 0;
+    *min_us = (g_sync_min_us == INT64_MAX) ? 0 : g_sync_min_us;
+    *max_us = g_sync_max_us;
+}
+
+void lcd_reset_stats(void)
+{
+    g_sync_count = 0;
+    g_sync_total_us = 0;
+    g_sync_max_us = 0;
+    g_sync_min_us = INT64_MAX;
 }
 
 /**
@@ -494,16 +590,12 @@ void lcd_sync(void)
  */
 void lcd_clear(uint32_t color)
 {
-    uint32_t i;  /* 循环计数器 */
+    uint32_t i;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 遍历缓冲区中的每个像素（32位 = 4字节） */
-    /* 总像素数 = 缓冲区大小 / 每像素字节数(4) */
-    for (i = 0; i < (uint32_t)(back_buffer_size / 4); i++) {
-        /* 将每个像素设置为指定颜色 */
-        back_buffer[i] = color;
+    for (i = 0; i < (uint32_t)(frame_size / 4); i++) {
+        draw_buffer[i] = color;
     }
 }
 
@@ -522,10 +614,8 @@ void lcd_clear(uint32_t color)
  */
 void lcd_draw_point(uint32_t x, uint32_t y, uint32_t color)
 {
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 调用底层像素绘制函数，带边界检查 */
     draw_pixel_direct(x, y, color);
 }
 
@@ -550,39 +640,27 @@ void lcd_draw_point(uint32_t x, uint32_t y, uint32_t color)
  */
 void lcd_draw_hline(uint32_t x, uint32_t y, uint32_t length, uint32_t color)
 {
-    uint32_t i;       /* 循环计数器 */
-    uint32_t end;     /* 线段终点X坐标 */
-    uint32_t temp;    /* 临时像素索引 */
+    uint32_t i;
+    uint32_t end;
+    uint32_t temp;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 第1步：边界检查和截断 */
-
-    /* 检查X坐标是否超出右边界，如果是则截断到最右像素 */
     if (x >= (uint32_t)lcd_params.width)
         x = lcd_params.width - 1;
 
-    /* 检查Y坐标是否超出下边界，如果是则截断到最下像素 */
     if (y >= (uint32_t)lcd_params.height)
         y = lcd_params.height - 1;
 
-    /* 第2步：计算线段终点X坐标 */
-    end = x + length - 1;  /* 终点 = 起点 + 长度 - 1（因为包含起点） */
+    end = x + length - 1;
 
-    /* 第3步：检查终点是否超出右边界，如果是则截断 */
     if (end >= (uint32_t)lcd_params.width)
         end = lcd_params.width - 1;
 
-    /* 第4步：计算起始像素在缓冲区中的索引 */
-    /* 公式：Y坐标 * 每行像素数 + X坐标 */
-    /* line_length是每行字节数，除以4得到每行像素数（假设32bpp） */
     temp = y * (lcd_params.line_length / 4) + x;
 
-    /* 第5步：循环绘制每个像素 */
-    /* 从x到end，逐像素向右绘制 */
     for (i = x; i <= end; i++, temp++)
-        back_buffer[temp] = color;
+        draw_buffer[temp] = color;
 }
 
 /**
@@ -606,38 +684,27 @@ void lcd_draw_hline(uint32_t x, uint32_t y, uint32_t length, uint32_t color)
  */
 void lcd_draw_vline(uint32_t x, uint32_t y, uint32_t length, uint32_t color)
 {
-    uint32_t i;       /* 循环计数器 */
-    uint32_t end;     /* 线段终点Y坐标 */
-    uint32_t temp;    /* 临时像素索引 */
+    uint32_t i;
+    uint32_t end;
+    uint32_t temp;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 第1步：边界检查和截断 */
-
-    /* 检查X坐标是否超出右边界 */
     if (x >= (uint32_t)lcd_params.width)
         x = lcd_params.width - 1;
 
-    /* 检查Y坐标是否超出下边界 */
     if (y >= (uint32_t)lcd_params.height)
         y = lcd_params.height - 1;
 
-    /* 第2步：计算线段终点Y坐标 */
     end = y + length - 1;
 
-    /* 第3步：检查终点是否超出下边界 */
     if (end >= (uint32_t)lcd_params.height)
         end = lcd_params.height - 1;
 
-    /* 第4步：计算起始像素索引 */
     temp = y * (lcd_params.line_length / 4) + x;
 
-    /* 第5步：循环绘制每个像素 */
-    /* 从y到end，每次向下移动一行 */
-    /* 每行像素在缓冲区中相差line_length/4个位置 */
     for (i = y; i <= end; i++, temp += (lcd_params.line_length / 4))
-        back_buffer[temp] = color;
+        draw_buffer[temp] = color;
 }
 
 /**
@@ -664,30 +731,16 @@ void lcd_draw_vline(uint32_t x, uint32_t y, uint32_t length, uint32_t color)
  */
 void lcd_draw_rect(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color)
 {
-    /* 计算边框宽度和高度（加1因为包含端点） */
     uint32_t x_len = x2 - x1 + 1;
-    /* 减去顶边和底边本身占用的像素 */
     uint32_t y_len = y2 - y1 - 1;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 第1步：绘制顶边（水平线） */
-    /* 从(x1, y1)开始，宽度为x_len */
     lcd_draw_hline(x1, y1, x_len, color);
-
-    /* 第2步：绘制底边（水平线） */
-    /* 从(x1, y2)开始，宽度为x_len */
     lcd_draw_hline(x1, y2, x_len, color);
 
-    /* 第3步：绘制左边和右边（仅当有中间部分时） */
     if (y_len > 0) {
-        /* 绘制左边（垂直线） */
-        /* 从(x1, y1+1)开始，高度为y_len（不含顶角） */
         lcd_draw_vline(x1, y1 + 1, y_len, color);
-
-        /* 绘制右边（垂直线） */
-        /* 从(x2, y1+1)开始，高度为y_len（不含顶角） */
         lcd_draw_vline(x2, y1 + 1, y_len, color);
     }
 }
@@ -715,29 +768,21 @@ void lcd_draw_rect(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t 
  */
 void lcd_fill(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color)
 {
-    uint32_t y;      /* 外层循环：Y坐标（行号） */
-    uint32_t x;      /* 内层循环：X坐标（列号） */
-    uint32_t temp;   /* 每行起始像素索引 */
+    uint32_t y;
+    uint32_t x;
+    uint32_t temp;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 第1步：边界截断 */
-
-    /* 检查x2是否超出右边界，截断到最右像素 */
     if (x2 >= (uint32_t)lcd_params.width)
         x2 = lcd_params.width - 1;
 
-    /* 检查y2是否超出下边界，截断到最下像素 */
     if (y2 >= (uint32_t)lcd_params.height)
         y2 = lcd_params.height - 1;
 
-    /* 第2步：外层循环遍历每一行 */
     for (y = y1, temp = y1 * (lcd_params.line_length / 4); y <= y2; y++, temp += (lcd_params.line_length / 4)) {
-        /* 第3步：内层循环遍历该行的每个像素 */
         for (x = x1; x <= x2; x++)
-            /* 填充像素：每行起始位置 + 列偏移 */
-            back_buffer[temp + x] = color;
+            draw_buffer[temp + x] = color;
     }
 }
 
@@ -769,64 +814,32 @@ void lcd_fill(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t color
  */
 void lcd_draw_char(uint32_t x, uint32_t y, char c, uint32_t color)
 {
-    uint32_t i, j;           /* 循环计数器：i=行号，j=位号 */
-    uint8_t mask;            /* 当前行的点阵数据 */
-    uint8_t char_offset = c - ' ';  /* 字符在点阵数组中的索引 */
+    uint32_t i, j;
+    uint8_t mask;
+    uint8_t char_offset = c - ' ';
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 检查字符偏移是否在有效范围内（0-94） */
     if (char_offset >= 95) return;
 
-    /* 第1步：遍历字符点阵的每一行（12行） */
     for (i = 0; i < 12; i++) {
-        /* 获取当前行的点阵数据（一个字节） */
         mask = char_map[char_offset][i];
-
-        /* 第2步：遍历当前行的每个像素位（8位） */
         for (j = 0; j < 8; j++) {
-            /* 第3步：检查当前位是否为1 */
-            /* 0x80 >> j：从最高位开始，逐位检查 */
             if (mask & (0x80 >> j))
-                /* 如果该位为1，则绘制像素 */
                 draw_pixel_direct(x + j, y + i, color);
         }
     }
 }
 
-/**
- * @brief 绘制ASCII字符串
- *
- * 在指定位置连续绘制多个ASCII字符
- *
- * @param x 起始X坐标（第一个字符左上角）
- * @param y 起始Y坐标（第一个字符左上角）
- * @param str 字符串（以'\0'结尾）
- * @param color 颜色值（ARGB格式，32位）
- *
- * 实现说明：
- * - 简单遍历字符串的每个字符
- * - 每个字符宽度为8像素
- * - 下一个字符的X坐标 = 当前字符X坐标 + 8
- *
- * 限制：
- * - 仅支持ASCII字符
- * - 不支持换行、制表符等特殊字符
- * - 中文需要使用lcd_draw_string_cn函数
- */
 void lcd_draw_string(uint32_t x, uint32_t y, const char *str, uint32_t color)
 {
-    uint32_t i = 0;  /* 字符串索引 */
+    uint32_t i = 0;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return;
+    if (!draw_buffer) return;
 
-    /* 遍历字符串的每个字符，直到遇到'\0'结束符 */
     while (str[i] != '\0') {
-        /* 绘制当前字符，X坐标随索引递增 */
         lcd_draw_char(x + i * 8, y, str[i], color);
-        i++;  /* 处理下一个字符 */
+        i++;
     }
 }
 
@@ -870,11 +883,10 @@ int lcd_draw_bmp(const char *bmp_path, uint32_t start_x, uint32_t start_y)
     uint32_t row, col;                  /* 循环计数器：行和列 */
     uint32_t bmp_width, bmp_height;     /* BMP图像尺寸 */
     uint32_t row_size;                  /* 每行字节数（含对齐） */
-    uint32_t actual_row_size;           /* 每行实际字节数（不含对齐） */
-    uint8_t *row_ptr;                   /* 当前行指针 */
+    uint32_t actual_row_size;
+    uint8_t *row_ptr;
 
-    /* 检查后缓冲区是否有效 */
-    if (!back_buffer) return -1;
+    if (!draw_buffer) return -1;
 
     /* ========== 第1步：打开BMP文件 ========== */
     bmp_fd = open(bmp_path, O_RDONLY);  /* 以只读模式打开 */
@@ -1151,8 +1163,7 @@ void lcd_freetype_set_size(uint32_t font_size)
  */
 void lcd_draw_string_cn(uint32_t x, uint32_t y, const char *str, uint32_t color)
 {
-    /* 检查后缓冲区和FreeType是否已初始化 */
-    if (!back_buffer || !g_ft_initialized)
+    if (!draw_buffer || !g_ft_initialized)
         return;
 
     /* 初始化绘制位置（画笔位置） */

@@ -135,9 +135,6 @@ int app_init(AppContext *ctx, const char *font_path)
      * - 成功返回0
      * - 失败返回-1（可能是设备不存在） */
     if (lcd_init() < 0) {
-        /* LCD初始化失败，打印错误信息
-         * 这是严重错误，因为没有LCD就无法显示UI
-         * 返回-1表示初始化失败 */
         printf("Failed to initialize LCD\n");
         return -1;
     }
@@ -405,32 +402,7 @@ int app_run(AppContext *ctx)
          * - 减少不必要的屏幕刷新
          * - 支持动画效果的正常显示 */
         if (ui_manager_needs_redraw()) {
-            /* Step 5d: 执行屏幕重绘
-             * 调用UI管理器的重绘函数
-             * 会调用当前屏幕的draw函数
-             * 绘制所有需要更新的UI元素
-             *
-             * 注意：这只是绘制到后缓冲区
-             * 还没有同步到实际LCD屏幕 */
             ui_manager_redraw();
-
-            /* Step 5e: 同步到LCD屏幕
-             * lcd_sync将后缓冲区的内容
-             * 复制到帧缓冲设备
-             * 这样用户才能看到屏幕变化
-             *
-             * 这是双缓冲策略的最后一步
-             * 确保先画完所有内容，再一次性显示
-             * 避免屏幕闪烁 */
-            lcd_sync();
-
-            /* Step 5f: 清除重绘标志
-             * 设置needs_redraw为false
-             * 表示本次刷新已完成
-             * 下次刷新需要重新设置标志
-             *
-             * 使用UI管理器提供的函数设置标志
-             * 而不是直接访问内部变量 */
             ui_manager_set_redraw(false);
         }
 

@@ -401,4 +401,8 @@ int lcd_draw_bmp(const char *bmp_path, uint32_t start_x, uint32_t start_y);
  */
 void lcd_sync(void);
 
+void lcd_get_stats(int *count, int64_t *avg_us, int64_t *min_us, int64_t *max_us);
+
+void lcd_reset_stats(void);
+
 #endif

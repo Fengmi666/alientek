@@ -21,6 +21,16 @@
  * - 依赖ui_config获取配置常量
  */
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <stdint.h>
+#include "../../bsp/lcd/lcd.h"
+#include "../core/ui_manager.h"
+#include "../core/ui_config.h"
+#include "ui_widgets.h"
+
 /**
  * @brief 静态变量：上次显示的分钟值
  *
