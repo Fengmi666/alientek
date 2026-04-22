@@ -3,7 +3,7 @@
  * @brief UI管理器核心实现
  *
  * 负责UI系统的初始化、事件处理、屏幕绘制和导航管理
- * 采用屏幕对象查表模式，遵循开闭原则
+ * 采用页面自动注册机制，遵循开闭原则
  */
 
 #include <stdio.h>
@@ -11,18 +11,11 @@
 #include "../../bsp/lcd/lcd.h"
 #include "ui_manager.h"
 #include "ui_types.h"
-#include "ui_widgets.h"
 #include "ui_config.h"
-#include "screens/screen_home.h"
-#include "screens/screen_settings.h"
-#include "screens/screen_nav.h"
-#include "screens/screen_music.h"
-#include "screens/screen_rearview.h"
+#include "../widgets/widget.h"
+#include "../widgets/button.h"
 
-static UIContext g_ui_ctx = {0};
-
-uint32_t screen_width = 480;
-uint32_t screen_height = 272;
+#define MAX_REGISTERED_SCREENS 16
 
 typedef struct {
     int pressed;
@@ -31,28 +24,58 @@ typedef struct {
     int last_screen;
 } TouchState;
 
+static UIContext g_ui_ctx = {0};
+uint32_t screen_width = 480;
+uint32_t screen_height = 272;
 static TouchState g_touch_state = {0};
-
 static const UIScreenOps* g_screens[SCREEN_COUNT] = {0};
+static const UIScreenOps* g_registered_screens[MAX_REGISTERED_SCREENS] = {0};
+static uint32_t g_registered_count = 0;
+
+void ui_manager_register_screen(const UIScreenOps* ops)
+{
+    if (!ops || g_registered_count >= MAX_REGISTERED_SCREENS) {
+        return;
+    }
+    if (ops->id >= SCREEN_COUNT) {
+        return;
+    }
+    g_screens[ops->id] = ops;
+    g_registered_screens[g_registered_count++] = ops;
+    printf("[UI] Registered screen: %d\n", ops->id);
+    fflush(stdout);
+}
+
+#define REGISTER_SCREEN(_screen_getter) \
+    do { \
+        extern const UIScreenOps* _screen_getter(void); \
+        ui_manager_register_screen(_screen_getter()); \
+    } while(0)
 
 int ui_manager_init(void)
 {
     memset(&g_ui_ctx, 0, sizeof(g_ui_ctx));
+
+    LCD_Params params = lcd_get_params();
+    g_ui_ctx.screen_width = params.width;
+    g_ui_ctx.screen_height = params.height;
+    screen_width = params.width;
+    screen_height = params.height;
+
     g_ui_ctx.current_screen = SCREEN_HOME;
     g_ui_ctx.needs_redraw = true;
     g_ui_ctx.stack_top = -1;
 
-    g_screens[SCREEN_HOME] = screen_home_get_ops();
-    g_screens[SCREEN_SETTINGS] = screen_settings_get_ops();
-    g_screens[SCREEN_NAVIGATION] = screen_nav_get_ops();
-    g_screens[SCREEN_MUSIC] = screen_music_get_ops();
-    g_screens[SCREEN_REARVIEW] = screen_rearview_get_ops();
+    REGISTER_SCREEN(screen_home_get_ops);
+    REGISTER_SCREEN(screen_settings_get_ops);
+    REGISTER_SCREEN(screen_nav_get_ops);
+    REGISTER_SCREEN(screen_music_get_ops);
+    REGISTER_SCREEN(screen_rearview_get_ops);
 
-    LCD_Params params = lcd_get_params();
-    screen_width = params.width;
-    screen_height = params.height;
+    printf("[UI] Manager initialized (screen: %dx%d)\n",
+           g_ui_ctx.screen_width, g_ui_ctx.screen_height);
+    fflush(stdout);
 
-    ui_widgets_init();
     return 0;
 }
 
@@ -77,32 +100,40 @@ void ui_manager_handle_touch(int x, int y, bool pressed)
         g_touch_state.pressed = 0;
 
         if (g_ui_ctx.current_screen != SCREEN_HOME) {
-            if (ui_widgets_touch_in_button(release_x, release_y,
-                UI_BACK_BTN_X, UI_BACK_BTN_Y, UI_BACK_BTN_W, UI_BACK_BTN_H)) {
+            uint32_t back_btn_x = UI_BACK_BTN_X;
+            uint32_t back_btn_y = UI_BACK_BTN_Y;
+            uint32_t back_btn_w = UI_BACK_BTN_W;
+            uint32_t back_btn_h = UI_BACK_BTN_H;
+
+            if (release_x >= back_btn_x && release_x <= back_btn_x + back_btn_w &&
+                release_y >= back_btn_y && release_y <= back_btn_y + back_btn_h) {
                 ui_manager_go_back();
                 return;
             }
         }
 
-        uint32_t btn_y = screen_height - UI_BOTTOM_BAR_Y_OFFSET;
+        uint32_t btn_y = g_ui_ctx.screen_height - UI_BOTTOM_BAR_Y_OFFSET;
         uint32_t total_width = UI_BTN_WIDTH * 3 + UI_BTN_SPACING * 2;
-        uint32_t start_x = (screen_width - total_width) / 2;
+        uint32_t start_x = (g_ui_ctx.screen_width - total_width) / 2;
 
-        if (ui_widgets_touch_in_button(release_x, release_y, start_x, btn_y, UI_BTN_WIDTH, UI_BTN_HEIGHT)) {
+        if (release_x >= start_x && release_x <= start_x + UI_BTN_WIDTH &&
+            release_y >= btn_y && release_y <= btn_y + UI_BTN_HEIGHT) {
             while (g_ui_ctx.stack_top >= 0) {
                 ui_manager_go_back();
             }
             g_ui_ctx.needs_redraw = true;
             return;
         }
-        else if (ui_widgets_touch_in_button(release_x, release_y,
-                   start_x + UI_BTN_WIDTH + UI_BTN_SPACING, btn_y, UI_BTN_WIDTH, UI_BTN_HEIGHT)) {
+        else if (release_x >= start_x + UI_BTN_WIDTH + UI_BTN_SPACING &&
+                 release_x <= start_x + UI_BTN_WIDTH * 2 + UI_BTN_SPACING &&
+                 release_y >= btn_y && release_y <= btn_y + UI_BTN_HEIGHT) {
             printf("[Touch] REFRESH\n");
             g_ui_ctx.needs_redraw = true;
             return;
         }
-        else if (ui_widgets_touch_in_button(release_x, release_y,
-                   start_x + (UI_BTN_WIDTH + UI_BTN_SPACING) * 2, btn_y, UI_BTN_WIDTH, UI_BTN_HEIGHT)) {
+        else if (release_x >= start_x + (UI_BTN_WIDTH + UI_BTN_SPACING) * 2 &&
+                 release_x <= start_x + UI_BTN_WIDTH * 3 + UI_BTN_SPACING * 2 &&
+                 release_y >= btn_y && release_y <= btn_y + UI_BTN_HEIGHT) {
             printf("[Touch] ABOUT\n");
             return;
         }
@@ -194,6 +225,11 @@ UIScreen ui_manager_get_current_screen(void)
     return g_ui_ctx.current_screen;
 }
 
+UIContext* ui_manager_get_context(void)
+{
+    return &g_ui_ctx;
+}
+
 void ui_button_about(void)
 {
     printf("=================================\n");
@@ -202,4 +238,5 @@ void ui_button_about(void)
     printf("  LCD: 480x272\n");
     printf("  Touch: GT911\n");
     printf("=================================\n");
+    fflush(stdout);
 }

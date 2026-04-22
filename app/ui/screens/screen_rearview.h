@@ -6,7 +6,7 @@
 #ifndef __SCREEN_REARVIEW_H__
 #define __SCREEN_REARVIEW_H__
 
-#include "ui_types.h"
+#include "../core/ui_types.h"
 
 void screen_rearview_draw(UIContext *ctx);
 void screen_rearview_handle_touch(UIContext *ctx, int x, int y);

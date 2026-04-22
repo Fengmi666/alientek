@@ -6,7 +6,7 @@
 #ifndef __SCREEN_SETTINGS_H__
 #define __SCREEN_SETTINGS_H__
 
-#include "ui_types.h"
+#include "../core/ui_types.h"
 
 void screen_settings_draw(UIContext *ctx);
 void screen_settings_handle_touch(UIContext *ctx, int x, int y);

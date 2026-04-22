@@ -10,7 +10,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include "ui/ui_manager.h"
+#include "ui/core/ui_manager.h"
 
 /**
  * @brief 应用程序上下文结构体

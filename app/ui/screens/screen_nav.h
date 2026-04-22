@@ -6,7 +6,7 @@
 #ifndef __SCREEN_NAV_H__
 #define __SCREEN_NAV_H__
 
-#include "ui_types.h"
+#include "../core/ui_types.h"
 
 void screen_nav_draw(UIContext *ctx);
 void screen_nav_handle_touch(UIContext *ctx, int x, int y);

@@ -44,4 +44,9 @@
 
 #define UI_ANIMATION_FPS        60
 
+#define HOME_BTN_OFFSET_X        50
+#define HOME_TITLE_OFFSET_Y      80
+#define HOME_BTN_TEXT_OFFSET_X   15
+#define HOME_BTN_TEXT_OFFSET_Y   25
+
 #endif

@@ -6,7 +6,7 @@
 #ifndef __SCREEN_MUSIC_H__
 #define __SCREEN_MUSIC_H__
 
-#include "ui_types.h"
+#include "../core/ui_types.h"
 
 void screen_music_draw(UIContext *ctx);
 void screen_music_handle_touch(UIContext *ctx, int x, int y);

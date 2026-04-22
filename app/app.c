@@ -15,7 +15,7 @@
 #include "../config/config.h"
 #include "../bsp/lcd/lcd.h"
 #include "../bsp/touch/touch.h"
-#include "ui/ui_manager.h"
+#include "ui/core/ui_manager.h"
 
 /**
  * @brief 运行标志

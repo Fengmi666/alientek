@@ -18,6 +18,7 @@ void ui_manager_set_redraw(bool value);
 void ui_manager_navigate_to(UIScreen screen);
 void ui_manager_go_back(void);
 UIScreen ui_manager_get_current_screen(void);
-void ui_button_about(void);
+UIContext* ui_manager_get_context(void);
+void ui_manager_register_screen(const UIScreenOps* ops);
 
 #endif

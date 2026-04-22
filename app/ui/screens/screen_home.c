@@ -5,9 +5,9 @@
 
 #include <stdio.h>
 #include "screen_home.h"
-#include "../ui_manager.h"
-#include "../ui_widgets.h"
-#include "../ui_config.h"
+#include "../core/ui_manager.h"
+#include "../widgets/ui_widgets.h"
+#include "../core/ui_config.h"
 #include "../../bsp/lcd/lcd.h"
 
 extern uint32_t screen_width;

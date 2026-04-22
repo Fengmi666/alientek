@@ -1,14 +1,16 @@
 /**
  * @file ui_widgets.h
- * @brief UI通用组件头文件
+ * @brief UI通用组件兼容层
  *
- * 声明状态栏、按钮、进度条等通用UI组件的绘制函数
+ * 提供与旧版ui_widgets API的兼容接口
+ * 这些函数将调用新的Widget对象系统
  */
 
 #ifndef __UI_WIDGETS_H__
 #define __UI_WIDGETS_H__
 
-#include "ui_types.h"
+#include "../core/ui_types.h"
+#include "../core/ui_config.h"
 
 void ui_widgets_init(void);
 void ui_widgets_draw_status_bar(void);
